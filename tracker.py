@@ -1,34 +1,116 @@
-"""Poll Reddit's public JSON API and persist post snapshots to CSV.
+"""Poll Reddit's public JSON API and persist post snapshots to CSV and SQLite.
 
-The tracker is intentionally configurable so the same code can be used for the
-full 3-hour assignment run or for shorter local smoke tests.
+The tracker is configurable for multi-hour assignment runs, quick smoke tests,
+or multi-subreddit background monitoring.
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
-from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
+import sys
+import threading
 import time
-from typing import Iterable
+from typing import Callable, Sequence
+import uuid
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+_ROOT = Path(__file__).resolve().parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from storage import (  # noqa: E402
+    RedditPost,
+    insert_snapshot_rows_db,
+    upsert_run,
+    write_snapshot_rows,
+)
 
 
-DEFAULT_USER_AGENT = "reddit-growth-tracker/1.0"
+DEFAULT_USER_AGENT = "python:reddit-growth-tracker:v2.0 (by /u/reddit_growth_tracker)"
+logger = logging.getLogger("reddit_tracker")
 
 
-@dataclass(frozen=True)
-class RedditPost:
-    post_id: str
-    title: str
-    score: int
-    num_comments: int
-    created_utc: float
-    permalink: str
-    url: str
+def _safe_int(value: object, default: int = 0) -> int:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: object, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_str(value: object, default: str = "") -> str:
+    if value is None:
+        return default
+    return str(value)
+
+
+def normalize_subreddit(subreddit: str) -> str:
+    """Normalize a subreddit name by stripping whitespace and leading r/ prefixes."""
+    cleaned = subreddit.strip().strip("/")
+    if cleaned.lower().startswith("r/"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.strip("/")
+    if not cleaned:
+        raise ValueError("Subreddit name cannot be empty.")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"Invalid subreddit name: {subreddit!r}")
+    return cleaned
+
+
+def parse_subreddits(raw: str | Sequence[str]) -> list[str]:
+    """Parse comma-separated or list subreddit inputs into unique normalized names."""
+    items = [raw] if isinstance(raw, str) else list(raw)
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        for part in str(item).split(","):
+            if not part.strip():
+                continue
+            name = normalize_subreddit(part)
+            key = name.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(name)
+    if not result:
+        raise ValueError("At least one valid subreddit must be provided.")
+    return result
+
+
+def build_session(user_agent: str = DEFAULT_USER_AGENT, max_retries: int = 3) -> requests.Session:
+    """Create a requests Session configured with retry and 429 backoff."""
+    session = requests.Session()
+    session.headers.update({"User-Agent": user_agent})
+    retry = Retry(
+        total=max_retries,
+        connect=max_retries,
+        read=max_retries,
+        status=max_retries,
+        backoff_factor=1.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET"}),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 def fetch_posts(
@@ -39,132 +121,269 @@ def fetch_posts(
     time_filter: str = "day",
     user_agent: str = DEFAULT_USER_AGENT,
     timeout: int = 20,
+    session: requests.Session | None = None,
 ) -> list[RedditPost]:
     """Fetch the current listing from Reddit's public JSON endpoint."""
+    clean_sub = normalize_subreddit(subreddit)
+    if limit < 1 or limit > 100:
+        raise ValueError("limit must be between 1 and 100.")
 
-    url = f"https://www.reddit.com/r/{subreddit}/{sort}.json"
-    headers = {"User-Agent": user_agent}
-    params = {"limit": limit}
+    url = f"https://www.reddit.com/r/{clean_sub}/{sort}.json"
+    params: dict[str, object] = {"limit": limit}
     if sort in {"top", "controversial"}:
         params["t"] = time_filter
 
-    response = requests.get(url, headers=headers, params=params, timeout=timeout)
-    response.raise_for_status()
-    payload = response.json()
+    own_session = session is None
+    active_session = session or build_session(user_agent=user_agent)
+    try:
+        response = active_session.get(
+            url,
+            headers={"User-Agent": user_agent},
+            params=params,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    finally:
+        if own_session:
+            active_session.close()
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"Unexpected Reddit payload type: {type(payload).__name__}")
 
     posts: list[RedditPost] = []
-    for child in payload.get("data", {}).get("children", []):
-        data = child.get("data", {})
+    children = payload.get("data", {}).get("children", []) or []
+    for idx, child in enumerate(children, start=1):
+        data = (child or {}).get("data") or {}
+        post_id = _safe_str(data.get("id")).strip()
+        if not post_id:
+            continue
         posts.append(
             RedditPost(
-                post_id=str(data.get("id", "")),
-                title=str(data.get("title", "")),
-                score=int(data.get("score", 0)),
-                num_comments=int(data.get("num_comments", 0)),
-                created_utc=float(data.get("created_utc", 0.0)),
-                permalink=str(data.get("permalink", "")),
-                url=str(data.get("url", "")),
+                post_id=post_id,
+                title=_safe_str(data.get("title")),
+                score=_safe_int(data.get("score"), 0),
+                num_comments=_safe_int(data.get("num_comments"), 0),
+                created_utc=_safe_float(data.get("created_utc"), 0.0),
+                permalink=_safe_str(data.get("permalink")),
+                url=_safe_str(data.get("url")),
+                rank=idx,
+                upvote_ratio=_safe_float(data.get("upvote_ratio"), 0.0),
+                stickied=bool(data.get("stickied", False)),
+                author=_safe_str(data.get("author")),
+                link_flair_text=_safe_str(data.get("link_flair_text")),
             )
         )
 
-    return [post for post in posts if post.post_id]
-
-
-def write_snapshot_rows(
-    csv_path: Path,
-    snapshot_time: datetime,
-    posts: Iterable[RedditPost],
-    subreddit: str,
-    sort: str,
-) -> None:
-    """Append a single snapshot to the tracking CSV."""
-
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    file_exists = csv_path.exists()
-    fieldnames = [
-        "snapshot_time",
-        "subreddit",
-        "sort",
-        "post_id",
-        "title",
-        "score",
-        "num_comments",
-        "created_utc",
-        "permalink",
-        "url",
-    ]
-
-    with csv_path.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        if not file_exists:
-            writer.writeheader()
-        for post in posts:
-            writer.writerow(
-                {
-                    "snapshot_time": snapshot_time.isoformat(),
-                    "subreddit": subreddit,
-                    "sort": sort,
-                    "post_id": post.post_id,
-                    "title": post.title,
-                    "score": post.score,
-                    "num_comments": post.num_comments,
-                    "created_utc": datetime.fromtimestamp(post.created_utc, tz=timezone.utc).isoformat()
-                    if post.created_utc
-                    else "",
-                    "permalink": f"https://www.reddit.com{post.permalink}" if post.permalink else "",
-                    "url": post.url,
-                }
-            )
+    return posts
 
 
 def poll_subreddit(
-    subreddit: str,
+    subreddit: str | Sequence[str],
     *,
     duration_hours: float = 3.0,
     interval_minutes: float = 30.0,
     limit: int = 25,
     sort: str = "hot",
     time_filter: str = "day",
-    output_csv: Path = Path("post_history.csv"),
+    output_csv: Path | None = Path("post_history.csv"),
+    db_path: Path | None = Path("tracker.db"),
     user_agent: str = DEFAULT_USER_AGENT,
-) -> None:
-    """Poll Reddit repeatedly and append each snapshot to the history CSV."""
+    overwrite_csv: bool = False,
+    run_id: str | None = None,
+    stop_event: threading.Event | None = None,
+    on_snapshot: Callable[[dict[str, object]], None] | None = None,
+) -> str:
+    """Poll one or more subreddits repeatedly and persist each snapshot.
 
-    total_seconds = max(duration_hours, 0.0) * 3600.0
-    interval_seconds = max(interval_minutes, 0.1) * 60.0
-    snapshot_count = max(1, int(total_seconds // interval_seconds) + 1)
+    Returns the run_id for the completed (or stopped) run.
+    """
+    subreddits = parse_subreddits(subreddit)
+    if duration_hours < 0:
+        raise ValueError("duration_hours must be >= 0.")
+    if interval_minutes <= 0:
+        raise ValueError("interval_minutes must be > 0.")
+    if limit < 1 or limit > 100:
+        raise ValueError("limit must be between 1 and 100.")
 
-    for index in range(snapshot_count):
-        snapshot_time = datetime.now(timezone.utc)
-        posts = fetch_posts(
-            subreddit,
-            sort=sort,
-            limit=limit,
-            time_filter=time_filter,
-            user_agent=user_agent,
+    if interval_minutes < 0.05:
+        logger.warning(
+            "interval_minutes=%.3f is very aggressive and may trigger Reddit 429 rate limits; clamping to 0.05 (3s).",
+            interval_minutes,
         )
-        write_snapshot_rows(output_csv, snapshot_time, posts, subreddit, sort)
+        interval_minutes = 0.05
 
-        if index < snapshot_count - 1:
-            time.sleep(interval_seconds)
+    total_seconds = duration_hours * 3600.0
+    interval_seconds = interval_minutes * 60.0
+    snapshot_count = max(1, int(total_seconds // interval_seconds) + 1)
+    active_run_id = run_id or f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+    started_at = datetime.now(timezone.utc)
+
+    if overwrite_csv and output_csv is not None and output_csv.exists():
+        output_csv.unlink()
+
+    if db_path is not None:
+        upsert_run(
+            db_path,
+            run_id=active_run_id,
+            subreddits=subreddits,
+            sort=sort,
+            started_at=started_at,
+            status="running",
+            duration_hours=duration_hours,
+            interval_minutes=interval_minutes,
+            limit_count=limit,
+            snapshots_completed=0,
+            snapshots_total=snapshot_count,
+        )
+
+    session = build_session(user_agent=user_agent)
+    start_monotonic = time.monotonic()
+    completed = 0
+    last_error = ""
+    final_status = "completed"
+
+    try:
+        for index in range(snapshot_count):
+            if stop_event is not None and stop_event.is_set():
+                final_status = "stopped"
+                break
+
+            snapshot_time = datetime.now(timezone.utc)
+            total_posts_this_tick = 0
+
+            for sub in subreddits:
+                try:
+                    posts = fetch_posts(
+                        sub,
+                        sort=sort,
+                        limit=limit,
+                        time_filter=time_filter,
+                        user_agent=user_agent,
+                        session=session,
+                    )
+                    if not posts:
+                        logger.warning("Snapshot %d/%d: r/%s returned 0 posts.", index + 1, snapshot_count, sub)
+                    if output_csv is not None:
+                        write_snapshot_rows(
+                            output_csv,
+                            snapshot_time,
+                            posts,
+                            sub,
+                            sort,
+                            run_id=active_run_id,
+                        )
+                    if db_path is not None:
+                        insert_snapshot_rows_db(
+                            db_path,
+                            snapshot_time,
+                            posts,
+                            sub,
+                            sort,
+                            run_id=active_run_id,
+                        )
+                    total_posts_this_tick += len(posts)
+                    logger.info(
+                        "Snapshot %d/%d: r/%s (%s) -> %d posts saved",
+                        index + 1,
+                        snapshot_count,
+                        sub,
+                        sort,
+                        len(posts),
+                    )
+                except requests.RequestException as exc:
+                    last_error = f"r/{sub}: {exc}"
+                    logger.error("Snapshot %d/%d failed for r/%s: %s", index + 1, snapshot_count, sub, exc)
+
+            completed = index + 1
+            if db_path is not None:
+                upsert_run(
+                    db_path,
+                    run_id=active_run_id,
+                    subreddits=subreddits,
+                    sort=sort,
+                    started_at=started_at,
+                    status="running" if completed < snapshot_count else "completed",
+                    duration_hours=duration_hours,
+                    interval_minutes=interval_minutes,
+                    limit_count=limit,
+                    snapshots_completed=completed,
+                    snapshots_total=snapshot_count,
+                    last_error=last_error,
+                )
+
+            if on_snapshot is not None:
+                on_snapshot(
+                    {
+                        "run_id": active_run_id,
+                        "snapshot_index": completed,
+                        "snapshots_total": snapshot_count,
+                        "snapshot_time": snapshot_time.isoformat(),
+                        "posts_saved": total_posts_this_tick,
+                        "last_error": last_error,
+                    }
+                )
+
+            if index < snapshot_count - 1:
+                next_target = start_monotonic + (index + 1) * interval_seconds
+                sleep_for = max(0.0, next_target - time.monotonic())
+                if stop_event is not None:
+                    if stop_event.wait(timeout=sleep_for):
+                        final_status = "stopped"
+                        break
+                elif sleep_for > 0:
+                    time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        final_status = "stopped"
+        logger.info("Polling interrupted by user after %d/%d snapshots.", completed, snapshot_count)
+    finally:
+        session.close()
+        if db_path is not None:
+            upsert_run(
+                db_path,
+                run_id=active_run_id,
+                subreddits=subreddits,
+                sort=sort,
+                started_at=started_at,
+                status=final_status,
+                duration_hours=duration_hours,
+                interval_minutes=interval_minutes,
+                limit_count=limit,
+                snapshots_completed=completed,
+                snapshots_total=snapshot_count,
+                last_error=last_error,
+            )
+
+    return active_run_id
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Poll Reddit and persist post snapshots.")
-    parser.add_argument("subreddit", help="Subreddit to track, without the r/ prefix.")
+    parser.add_argument(
+        "subreddit",
+        help="Subreddit(s) to track (without r/ prefix, comma-separated for multiple).",
+    )
     parser.add_argument("--duration-hours", type=float, default=3.0)
     parser.add_argument("--interval-minutes", type=float, default=30.0)
     parser.add_argument("--limit", type=int, default=25)
-    parser.add_argument("--sort", choices=["hot", "new", "top", "controversial"], default="hot")
+    parser.add_argument("--sort", choices=["hot", "new", "top", "controversial", "rising"], default="hot")
     parser.add_argument("--time-filter", choices=["hour", "day", "week", "month", "year", "all"], default="day")
     parser.add_argument("--output", type=Path, default=Path("post_history.csv"))
+    parser.add_argument("--db", type=Path, default=Path("tracker.db"))
+    parser.add_argument("--no-db", action="store_true", help="Disable SQLite persistence.")
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite output CSV before polling.")
     parser.add_argument("--user-agent", default=DEFAULT_USER_AGENT)
     return parser
 
 
 def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
     args = build_argument_parser().parse_args()
-    poll_subreddit(
+    run_id = poll_subreddit(
         args.subreddit,
         duration_hours=args.duration_hours,
         interval_minutes=args.interval_minutes,
@@ -172,8 +391,11 @@ def main() -> None:
         sort=args.sort,
         time_filter=args.time_filter,
         output_csv=args.output,
+        db_path=None if args.no_db else args.db,
         user_agent=args.user_agent,
+        overwrite_csv=args.overwrite,
     )
+    logger.info("Finished run %s", run_id)
 
 
 if __name__ == "__main__":

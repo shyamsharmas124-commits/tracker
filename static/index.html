@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reddit Growth Tracker — Mission Control</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+          <path d="M2 12L6 8L9.5 10.5L14 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M11 4H14V7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div>
+        <h1>Reddit Growth Tracker</h1>
+        <p class="subtitle">Trajectory Analytics &amp; Live Mission Control</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="control-group">
+        <label for="run-select">Run / Source</label>
+        <select id="run-select"></select>
+      </div>
+      <div class="control-group">
+        <label for="subreddit-filter">Subreddit</label>
+        <select id="subreddit-filter">
+          <option value="">All Subreddits</option>
+        </select>
+      </div>
+      <button id="btn-demo" class="btn btn-secondary" title="Seed a realistic 3-hour demo dataset">
+        Load Demo Data
+      </button>
+      <div class="dropdown">
+        <button id="btn-export" class="btn btn-secondary">Export ▾</button>
+        <div id="export-menu" class="dropdown-menu hidden">
+          <a id="exp-csv" href="#">Download CSV</a>
+          <a id="exp-json" href="#">Download JSON</a>
+          <a id="exp-report" href="#">Download Report (.txt)</a>
+        </div>
+      </div>
+      <button id="btn-theme" class="btn btn-icon" title="Toggle Dark/Light Theme">◐</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Mission Control Panel -->
+    <section class="card mission-control">
+      <div class="card-header">
+        <div>
+          <h2>Live Mission Control</h2>
+          <p class="muted">Poll Reddit's public JSON API in the background and watch trajectories update live.</p>
+        </div>
+        <div id="live-status" class="status-pill status-idle">Idle</div>
+      </div>
+
+      <form id="launch-form" class="launch-grid">
+        <div class="field">
+          <label for="inp-subs">Subreddit(s)</label>
+          <input id="inp-subs" type="text" value="technology, programming" placeholder="e.g. technology, programming" required />
+        </div>
+        <div class="field">
+          <label for="inp-sort">Sort</label>
+          <select id="inp-sort">
+            <option value="hot" selected>hot</option>
+            <option value="rising">rising</option>
+            <option value="new">new</option>
+            <option value="top">top</option>
+            <option value="controversial">controversial</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="inp-duration">Duration (hrs)</label>
+          <input id="inp-duration" type="number" step="0.05" min="0" max="72" value="0.05" />
+        </div>
+        <div class="field">
+          <label for="inp-interval">Interval (min)</label>
+          <input id="inp-interval" type="number" step="0.1" min="0.05" max="180" value="0.5" />
+        </div>
+        <div class="field">
+          <label for="inp-limit">Limit</label>
+          <input id="inp-limit" type="number" min="1" max="100" value="25" />
+        </div>
+        <div class="field field-actions">
+          <button id="btn-start" type="submit" class="btn btn-primary">Start Tracking</button>
+          <button id="btn-stop" type="button" class="btn btn-danger hidden">Stop Run</button>
+        </div>
+      </form>
+
+      <div id="progress-wrap" class="progress-wrap hidden">
+        <div class="progress-meta">
+          <span id="progress-label">Snapshot 0 / 0</span>
+          <span id="progress-error" class="error-text"></span>
+        </div>
+        <div class="progress-bar">
+          <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Empty State -->
+    <section id="empty-state" class="card empty-state hidden">
+      <h3>No Snapshot Data Yet</h3>
+      <p class="muted">Start a live tracking run above, or click <strong>Load Demo Data</strong> to explore a 3-hour multi-subreddit dataset immediately.</p>
+      <button id="btn-demo-empty" class="btn btn-primary">Load 3-Hour Demo Dataset</button>
+    </section>
+
+    <!-- KPI Strip -->
+    <section id="kpi-strip" class="kpi-grid hidden">
+      <div class="kpi-card">
+        <span class="kpi-label">Tracked Posts</span>
+        <strong id="kpi-total" class="kpi-value">—</strong>
+        <span id="kpi-breakdown" class="kpi-sub">—</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Fastest Climber</span>
+        <strong id="kpi-fastest-val" class="kpi-value">—</strong>
+        <span id="kpi-fastest-title" class="kpi-sub truncate">—</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Peak Velocity</span>
+        <strong id="kpi-vel-val" class="kpi-value">—</strong>
+        <span id="kpi-vel-title" class="kpi-sub truncate">—</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Late Accelerators</span>
+        <strong id="kpi-acc-count" class="kpi-value accent-emerald">—</strong>
+        <span class="kpi-sub">Momentum building</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Most Consistent</span>
+        <strong id="kpi-cons-val" class="kpi-value">—</strong>
+        <span id="kpi-cons-title" class="kpi-sub truncate">—</span>
+      </div>
+    </section>
+
+    <!-- Interactive Trajectory Explorer -->
+    <section id="chart-section" class="card hidden">
+      <div class="card-header wrap">
+        <div>
+          <h2>Trajectory Explorer</h2>
+          <p class="muted">Click any post in the leaderboard below to isolate its curve, or hover to inspect exact snapshots.</p>
+        </div>
+        <div class="chart-controls">
+          <div class="pill-group" id="y-mode-pills">
+            <button class="pill active" data-ymode="score">Absolute Score</button>
+            <button class="pill" data-ymode="net_gain">Net Gain (+Δ)</button>
+            <button class="pill" data-ymode="velocity">Velocity (pts/hr)</button>
+            <button class="pill" data-ymode="num_comments">Comments</button>
+          </div>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chk-log" />
+            <span>Log Scale</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chk-age" />
+            <span>X: Post Age (hrs)</span>
+          </label>
+          <button id="btn-clear-isolate" class="btn btn-secondary btn-sm hidden">Show All</button>
+        </div>
+      </div>
+      <div id="trajectory-chart" class="chart-box"></div>
+    </section>
+
+    <!-- Post Leaderboard -->
+    <section id="leaderboard-section" class="card hidden">
+      <div class="card-header wrap">
+        <div>
+          <h2>Post Leaderboard</h2>
+          <p class="muted">Click a row to open the deep-dive drawer &amp; interval breakdown.</p>
+        </div>
+        <div class="leaderboard-controls">
+          <div class="pill-group" id="pattern-pills">
+            <button class="pill active" data-pattern="">All</button>
+            <button class="pill" data-pattern="late accelerator">Late Accelerator</button>
+            <button class="pill" data-pattern="early peaker">Early Peaker</button>
+            <button class="pill" data-pattern="steady climber">Steady Climber</button>
+            <button class="pill" data-pattern="declining">Declining</button>
+          </div>
+          <input id="search-input" type="search" placeholder="Filter by title or author..." />
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="leaderboard-table">
+          <thead>
+            <tr>
+              <th data-sort="rank">#</th>
+              <th data-sort="title">Post</th>
+              <th data-sort="pattern">Pattern</th>
+              <th data-sort="last_score" class="num">Score</th>
+              <th data-sort="absolute_growth" class="num">Growth</th>
+              <th data-sort="velocity_pts_per_hr" class="num">Velocity</th>
+              <th data-sort="consistency" class="num">Consistency</th>
+              <th data-sort="comment_growth" class="num">Comments</th>
+              <th data-sort="post_age_hours" class="num">Age (h)</th>
+            </tr>
+          </thead>
+          <tbody id="leaderboard-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Deep-Dive Slide-Over Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="detail-drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-header">
+      <div>
+        <span id="drawer-sub" class="badge badge-sub">r/subreddit</span>
+        <span id="drawer-pattern" class="badge">pattern</span>
+        <h3 id="drawer-title">Post Title</h3>
+      </div>
+      <button id="btn-close-drawer" class="btn btn-icon">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-actions">
+        <a id="drawer-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">Open on Reddit ↗</a>
+        <button id="drawer-isolate" class="btn btn-secondary btn-sm">Isolate on Main Chart</button>
+      </div>
+      <div id="drawer-stats" class="drawer-stats"></div>
+      <div id="drawer-chart" class="drawer-chart"></div>
+      <h4>Interval Breakdown</h4>
+      <div class="table-wrap">
+        <table class="mini-table">
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th class="num">Score</th>
+              <th class="num">Gain</th>
+              <th class="num">Vel (pts/h)</th>
+              <th class="num">Comments</th>
+            </tr>
+          </thead>
+          <tbody id="drawer-table-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
