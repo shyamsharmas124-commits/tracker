@@ -135,7 +135,7 @@ def _interval_velocities(scores: pd.Series, timestamps: pd.Series | None = None)
         return d_scores
 
     ts = pd.to_datetime(timestamps, utc=True)
-    dt_hours = np.diff(ts.astype("int64").to_numpy()) / 3_600_000_000_000.0
+    dt_hours = ts.diff().dt.total_seconds().iloc[1:].to_numpy(dtype=float) / 3600.0
     dt_hours = np.where(dt_hours > 1e-6, dt_hours, 1e-6)
     return d_scores / dt_hours
 
@@ -181,6 +181,30 @@ def classify_pattern(scores: pd.Series, timestamps: pd.Series | None = None) -> 
     return "steady climber"
 
 
+def _compute_trend_stats(scores: pd.Series, timestamps: pd.Series) -> tuple[float, int]:
+    """Compute linear/quadratic R^2 trend confidence and projected +2h score."""
+    y = scores.to_numpy(dtype=float)
+    if len(y) < 3:
+        return 0.0, int(y[-1])
+
+    ts = pd.to_datetime(timestamps, utc=True)
+    x = (ts - ts.iloc[0]).dt.total_seconds().to_numpy(dtype=float) / 3600.0
+    if np.allclose(x, x[0]):
+        return 0.0, int(y[-1])
+
+    deg = 2 if len(y) >= 4 else 1
+    coeffs = np.polyfit(x, y, deg=deg)
+    y_hat = np.polyval(coeffs, x)
+    ss_res = float(np.sum((y - y_hat) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2 = max(0.0, min(1.0, 1.0 - (ss_res / ss_tot))) if ss_tot > 1e-9 else 1.0
+
+    # Project +2h using damped linear slope to avoid runaway quadratic extrapolation
+    lin_coeffs = np.polyfit(x, y, deg=1)
+    projected = max(0, int(round(np.polyval(lin_coeffs, x[-1] + 2.0))))
+    return round(r2, 4), projected
+
+
 def analyse_history(frame: pd.DataFrame) -> pd.DataFrame:
     """Compute growth, velocity, acceleration, consistency, and engagement metrics per post."""
     rows: list[dict[str, object]] = []
@@ -210,6 +234,7 @@ def analyse_history(frame: pd.DataFrame) -> pd.DataFrame:
         acceleration = float(np.mean(np.diff(velocities))) if len(velocities) > 1 else 0.0
         consistency = _score_consistency(scores, timestamps)
         pattern = classify_pattern(scores, timestamps)
+        trend_r2, projected_2h_score = _compute_trend_stats(scores, timestamps)
 
         comment_first = int(comments.iloc[0])
         comment_last = int(comments.iloc[-1])
@@ -257,6 +282,8 @@ def analyse_history(frame: pd.DataFrame) -> pd.DataFrame:
                 "rank_first": rank_first,
                 "rank_last": rank_last,
                 "rank_change": rank_change,
+                "trend_r2": trend_r2,
+                "projected_2h_score": projected_2h_score,
                 "pattern": pattern,
             }
         )
@@ -274,6 +301,9 @@ def analyse_history(frame: pd.DataFrame) -> pd.DataFrame:
 
 def build_report(frame: pd.DataFrame) -> str:
     """Format a human-readable growth analysis report with consistent tie-breaking."""
+    if frame.empty:
+        return "Reddit Post Growth Analysis\n===========================\n\nNo posts available to report.\n"
+
     fastest = frame.sort_values(
         ["absolute_growth", "consistency", "velocity_pts_per_hr"],
         ascending=[False, False, False],
@@ -304,9 +334,10 @@ def build_report(frame: pd.DataFrame) -> str:
     ]
 
     for _, row in fastest.iterrows():
+        rate_str = f"{row['percentage_growth_rate']}%" if pd.notna(row["percentage_growth_rate"]) else "N/A"
         lines.append(
             f"- {row['title']} | growth=+{row['absolute_growth']} | vel={row['velocity_pts_per_hr']} pts/hr "
-            f"| rate={row['percentage_growth_rate']}% | acc={row['acceleration']} | consistency={row['consistency']} "
+            f"| rate={rate_str} | acc={row['acceleration']} | consistency={row['consistency']} "
             f"| comments=+{row['comment_growth']} | pattern={row['pattern']}"
         )
 

@@ -39,7 +39,7 @@ from storage import (  # noqa: E402
     mark_stale_runs_interrupted,
     upsert_run,
 )
-from tracker import parse_subreddits, poll_subreddit  # noqa: E402
+from tracker import compute_snapshot_count, parse_subreddits, poll_subreddit  # noqa: E402
 
 
 DEFAULT_DB_PATH = _ROOT / "tracker.db"
@@ -144,7 +144,7 @@ def start_run(payload: StartRunRequest) -> dict[str, object]:
         run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
         stop_event = threading.Event()
         interval_min = max(payload.interval_minutes, 0.05)
-        snapshot_total = max(1, int((payload.duration_hours * 3600.0) // (interval_min * 60.0)) + 1)
+        snapshot_total = compute_snapshot_count(payload.duration_hours, interval_min)
 
         # Register in SQLite synchronously before starting thread so /api/runs sees it immediately
         upsert_run(
@@ -406,9 +406,25 @@ def get_analysis(
         },
     }
 
+    subreddit_benchmarks = []
+    if len(subreddits) > 1:
+        for sub_name, sub_group in analysis.groupby("subreddit", sort=False):
+            top_row = sub_group.sort_values("absolute_growth", ascending=False).iloc[0]
+            subreddit_benchmarks.append(
+                {
+                    "subreddit": str(sub_name),
+                    "post_count": int(len(sub_group)),
+                    "median_velocity": round(float(sub_group["velocity_pts_per_hr"].median()), 2),
+                    "avg_growth": round(float(sub_group["absolute_growth"].mean()), 1),
+                    "top_title": str(top_row["title"]),
+                    "top_growth": int(top_row["absolute_growth"]),
+                }
+            )
+
     return {
         "kpis": kpis,
         "subreddits": subreddits,
+        "subreddit_benchmarks": subreddit_benchmarks,
         "posts": records,
         "trajectories": trajectories,
     }
@@ -428,9 +444,16 @@ def export_csv(
             raise HTTPException(status_code=404, detail="post_history.csv not found.")
         if not subreddit:
             return FileResponse(DEFAULT_CSV_PATH, filename="post_history.csv", media_type="text/csv")
-        frame = _load_frame(source="csv", subreddit=subreddit, include_stickied=True)
+        with DEFAULT_CSV_PATH.open("r", newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            filtered = [r for r in reader if r.get("subreddit", "").strip().lower() == subreddit.strip().lower()]
+        if not filtered:
+            raise HTTPException(status_code=404, detail=f"No CSV rows found for r/{subreddit}.")
         tmp_io = io.StringIO()
-        frame.to_csv(tmp_io, index=False)
+        writer = csv.DictWriter(tmp_io, fieldnames=CSV_FIELDNAMES)
+        writer.writeheader()
+        for row in filtered:
+            writer.writerow({field: row.get(field, "") for field in CSV_FIELDNAMES})
         tmp_io.seek(0)
         return StreamingResponse(
             iter([tmp_io.getvalue()]),

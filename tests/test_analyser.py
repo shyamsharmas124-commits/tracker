@@ -88,3 +88,10 @@ def test_stickied_string_false_and_zero_first_score(tmp_path: Path):
     assert len(frame) == 3
     analysis = analyse_history(frame)
     assert pd.isna(analysis.iloc[0]["percentage_growth_rate"])
+    assert analysis.iloc[0]["trend_r2"] == pytest.approx(1.0)
+    assert analysis.iloc[0]["projected_2h_score"] == 200
+
+
+def test_build_report_empty_dataframe():
+    report = build_report(pd.DataFrame())
+    assert "No posts available to report." in report

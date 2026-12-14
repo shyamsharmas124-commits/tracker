@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import logging
+import math
 from pathlib import Path
 import sys
 import threading
@@ -188,7 +189,7 @@ def fetch_posts(
         raise ValueError(f"Unexpected Reddit payload type: {type(payload).__name__}")
 
     posts: list[RedditPost] = []
-    children = payload.get("data", {}).get("children", []) or []
+    children = (payload.get("data") or {}).get("children") or []
     for idx, child in enumerate(children, start=1):
         data = (child or {}).get("data") or {}
         post_id = _safe_str(data.get("id")).strip()
@@ -212,6 +213,13 @@ def fetch_posts(
         )
 
     return posts
+
+
+def compute_snapshot_count(duration_hours: float, interval_minutes: float) -> int:
+    """Compute total snapshots without IEEE-754 floor-division drift."""
+    total_seconds = max(duration_hours, 0.0) * 3600.0
+    interval_seconds = max(interval_minutes, 0.05) * 60.0
+    return max(1, int(math.floor((total_seconds / interval_seconds) + 1e-6)) + 1)
 
 
 def poll_subreddit(
@@ -249,9 +257,8 @@ def poll_subreddit(
         )
         interval_minutes = 0.05
 
-    total_seconds = duration_hours * 3600.0
     interval_seconds = interval_minutes * 60.0
-    snapshot_count = max(1, int(total_seconds // interval_seconds) + 1)
+    snapshot_count = compute_snapshot_count(duration_hours, interval_minutes)
     active_run_id = run_id or f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     started_at = datetime.now(timezone.utc)
 

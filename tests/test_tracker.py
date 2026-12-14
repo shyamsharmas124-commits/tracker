@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from storage import RedditPost, write_snapshot_rows
-from tracker import fetch_posts, normalize_subreddit, parse_subreddits
+from tracker import compute_snapshot_count, fetch_posts, normalize_subreddit, parse_subreddits
 
 
 def test_normalize_and_parse_subreddits():
@@ -78,3 +78,19 @@ def test_write_snapshot_rows_writes_header_on_empty_file(tmp_path: Path):
     lines = csv_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert lines[0].startswith("run_id,snapshot_time,subreddit")
+
+
+def test_fetch_posts_handles_null_data_object():
+    mock_session = MagicMock()
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"data": None}
+    mock_session.get.return_value = mock_response
+
+    assert fetch_posts("technology", session=mock_session) == []
+
+
+def test_compute_snapshot_count_float_precision():
+    assert compute_snapshot_count(0.3, 6.0) == 4
+    assert compute_snapshot_count(3.0, 30.0) == 7
+    assert compute_snapshot_count(0.0, 30.0) == 1

@@ -1,64 +1,49 @@
 # Code & Architecture Critique (`crique.md`)
 
-A critical review of the current architecture, data pipeline, analytics, frontend, and deployment—with concrete solutions.
+A critical review of the current implementation (`8b0a223`) with concrete solutions.
 
 ---
 
-## 1. Backend & Concurrency (`server.py`, `tracker.py`)
+## 1. Frontend Performance & State Architecture (`static/app.js`)
 
-### Critique: Thread-Per-Run Model Has No Lifecycle Recovery or Pre-Registration
-- **Problem:** `start_run()` launches a raw `threading.Thread` and returns before `upsert_run()` writes to SQLite. There is no startup reconciliation for stale `"running"` rows left behind by crashes/restarts, and no cap on concurrent active runs (a user could spam **Start Tracking** and launch 20 polling threads against Reddit, triggering an IP-wide `429` ban).
+### Critique: Rebuilding All Plotly Traces on Hover & Poll
+- **Problem:** Calling `renderMainChart()` on `mouseenter`/`mouseleave` of every table row rebuilds all Plotly trace arrays and runs `Plotly.react()` repeatedly. Similarly, `openDrawer()` isn't synced with theme changes or live poll updates.
 - **Solution:**
-  - Call `upsert_run(..., status="running")` **synchronously** inside `start_run()` before starting the background thread so `/api/runs` immediately sees the run.
-  - Add a FastAPI `lifespan` startup hook that marks any leftover `"running"` rows in SQLite as `"interrupted"` on boot.
-  - Enforce a max concurrent runs limit (e.g., 1–2 active runs) and return `409 Conflict` if exceeded.
+  - Use `Plotly.restyle("trajectory-chart", { "line.width": [...], "opacity": [...] })` or a 60ms `requestAnimationFrame`/debounce for hover highlighting so hovering rows is instant and zero-allocation.
+  - Track `state.openDrawerKey` so theme toggles and live polls automatically refresh the open drawer chart too.
 
-### Critique: Synchronous `urllib3` Retry Sleeps Ignore Cancellation
-- **Problem:** Relying on `urllib3.Retry` for `429` `Retry-After` sleeps inside `session.get()` freezes the worker thread, making `stop_event` unresponsive during rate-limit backoffs.
-- **Solution:** Implement an explicit retry loop around `session.get()` that checks `stop_event.wait(timeout=backoff_seconds)` between attempts so cancellation is instantaneous.
-
-### Critique: Dual-Write (`CSV` + `SQLite`) Without a Single Source of Truth
-- **Problem:** `poll_subreddit()` writes to both `post_history.csv` and `tracker.db`, while `server.py` exposes both `"db"` and `"csv"` sources. Over time, `post_history.csv` accumulates mixed runs without cleanup, while `tracker.db` is the structured store.
-- **Solution:** Treat SQLite as the primary store for the web app and generate CSVs on-demand via `export_db_to_csv()` (keeping `--output post_history.csv` only for CLI users who explicitly want a standalone CSV).
+### Critique: Polling Completion State Machine Gap
+- **Problem:** `updateLiveBanner()` returns `shouldRefreshAnalysis` only while `running` is truthy, missing the transition from `running -> completed` (or `stopped`/`failed`) between ticks.
+- **Solution:** Track `state.wasRunning` in `state`; whenever `wasRunning && !running`, always trigger one final `fetchAnalysis()` and show a completion toast (`"Tracking run completed"` or `"Run stopped"`).
 
 ---
 
-## 2. Analytics & Math (`analyser.py`)
+## 2. Backend & Collector Robustness (`tracker.py`, `server.py`)
 
-### Critique: `classify_pattern` Still Uses Binary Half-Split Thresholds
-- **Problem:** Splitting `velocities` into `[:mid]` and `[mid:]` works for clean monotonic curves, but it is sensitive to single-interval noise (e.g., a brief Reddit vote-fuzzing dip right before `mid`) and cannot distinguish a post that *peaked and started decaying* from one that *slowed down slightly*.
-- **Solution:** Fit a weighted linear trend on interval velocities (slope of velocity over time = acceleration) or a quadratic regression $s(t) = at^2 + bt + c$, using $R^2$ and normalized curvature $a$ to classify with a confidence score.
-
-### Critique: `stickied` Parsing & Missing Data Robustness
-- **Problem:** `.astype(bool)` on string `"False"` evaluates to `True`. Also, `percentage_growth_rate` invents a denominator of `1` when `first_score <= 0`.
+### Critique: `payload.get("data", {})` Assumption & Float Division Drift
+- **Problem:** `payload.get("data", {})` fails when `"data"` is explicitly `null`, and `total_seconds // interval_seconds` is vulnerable to IEEE-754 float precision drift.
 - **Solution:**
-  - Parse `stickied` explicitly (`map({"true": True, "1": True, "false": False, "0": False})` or `pd.to_numeric` + `bool`).
-  - Return `None` (or `"N/A"` in UI) for `percentage_growth_rate` when `first_score <= 0` instead of a misleading `10000%` spike.
+  - Use `(payload.get("data") or {}).get("children") or []` in `fetch_posts()`.
+  - Extract a shared `compute_snapshot_count(duration_hours, interval_minutes)` helper using `math.floor((total_seconds / interval_seconds) + 1e-6) + 1` and use it in both `tracker.py` and `server.py` so UI progress totals and worker totals never disagree.
+
+### Critique: Duplicated `subreddit` / `csv` Export Logic
+- **Problem:** `export_csv()` has two separate code paths (`source == "csv"` vs `source == "db"`), producing different column schemas when `?subreddit=` is passed.
+- **Solution:** Normalize both paths to output `CSV_FIELDNAMES` consistently, or stream directly from `pd.read_csv` filtered by `subreddit`.
 
 ---
 
-## 3. Frontend & State Management (`static/app.js`, `static/styles.css`)
+## 3. Analytics & CLI (`analyser.py`, `visualiser.py`)
 
-### Critique: Full-Page Re-Render on Every 4-Second Poll
-- **Problem:** `pollTimer` calls `fetchRuns()` + `fetchAnalysis()`, which rebuilds the entire Plotly chart (`Plotly.newPlot`) and re-renders the entire DOM table every 4 seconds. This resets the user's Plotly zoom/pan state, clears hover tooltips, and can feel jarring while reading the leaderboard.
+### Critique: `build_report()` Lacks Empty-Guard & Trend Confidence
+- **Problem:** `build_report()` assumes at least 1 row exists and doesn't report statistical confidence ($R^2$) for its pattern classification.
 - **Solution:**
-  - Use `Plotly.react()` instead of `Plotly.newPlot()` and preserve `uirevision: "true"` in the Plotly layout so zoom/pan state is never lost on live updates.
-  - Only re-fetch `/api/analysis` when `snapshots_completed` actually increments.
-
-### Critique: Cluttered Chart Legend & Missing Visual Hierarchy
-- **Problem:** Rendering 25+ dimmed traces in the Plotly legend creates visual noise, and there is no quick way to toggle **Top 5 / Top 10 / All** traces on the chart.
-- **Solution:** Set `showlegend: isHighlighted` on traces, add a `"Top 5 / Top 10 / All"` trace selector, and show a subtle inline banner while a new run is fetching its very first snapshot instead of hiding the dashboard behind the empty state.
-
-### Critique: Error Handling via `window.alert()`
-- **Problem:** Form validation and API errors use `alert(...)`, which blocks the browser thread and formats FastAPI `422` error arrays as `[object Object]`.
-- **Solution:** Add a non-blocking inline toast/banner component and parse FastAPI `detail` arrays into readable field messages.
+  - Add an early return `"No posts available to report.\n"` when `frame.empty`.
+  - Compute linear/quadratic $R^2$ trend fit in `analyse_history()` so users can tell whether `"late accelerator"` is a clean curve or noisy 3-point data.
 
 ---
 
-## 4. Testing & Deployment (`tests/`, `render.yaml`)
+## 4. Testing Coverage (`tests/`)
 
-### Critique: No Live-Polling Integration Tests & Ephemeral Render Storage
-- **Problem:** `tests/test_server.py` only tests `/api/demo`, not `/api/runs/start` + `/api/runs/{id}/stop` or `export_csv` with `?subreddit=`. On Render Free, `tracker.db` is wiped on spin-down.
-- **Solution:**
-  - Add tests for `start_run` / `stop_run` (with mocked `fetch_posts`), zombie-run recovery, string `"False"` in `stickied`, and `subreddit`-filtered CSV export.
-  - Support `DATABASE_URL` (PostgreSQL / Supabase / Neon) as an optional backend for cloud deployments, or document Render Persistent Disk setup clearly.
+### Critique: Missing Tests for Null `"data"`, Float `snapshot_count`, and Live `start/stop` API
+- **Problem:** `tests/test_tracker.py` doesn't test `"data": null` or interruptible `429` retry cancellation, and `tests/test_server.py` doesn't test `POST /api/runs/start` + `POST /api/runs/{id}/stop` end-to-end.
+- **Solution:** Add mocked tests for `"data": null`, `stop_event` cancellation during `429` backoff, `compute_snapshot_count` edge cases, and `start_run` / `stop_run` / `409` concurrency limit.
