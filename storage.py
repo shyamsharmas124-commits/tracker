@@ -265,6 +265,32 @@ def list_runs(db_path: Path) -> list[dict[str, object]]:
     return [dict(row) for row in rows]
 
 
+def mark_stale_runs_interrupted(db_path: Path) -> int:
+    """Mark any leftover 'running' runs as 'interrupted' on server startup."""
+    if not db_path.exists():
+        return 0
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.execute(
+            "UPDATE runs SET status = 'interrupted', last_error = 'Server restarted while run was active' "
+            "WHERE status = 'running'"
+        )
+        conn.commit()
+        return int(cursor.rowcount)
+
+
+def delete_run(db_path: Path, run_id: str) -> bool:
+    """Delete a run and all its snapshots from SQLite."""
+    if not db_path.exists():
+        return False
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM snapshots WHERE run_id = ?", (run_id,))
+        cursor = conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
 def load_snapshots_db(
     db_path: Path,
     *,

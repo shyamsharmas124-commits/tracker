@@ -8,6 +8,8 @@
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
 </head>
 <body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
@@ -25,7 +27,10 @@
     <div class="topbar-controls">
       <div class="control-group">
         <label for="run-select">Run / Source</label>
-        <select id="run-select"></select>
+        <div class="inline-control">
+          <select id="run-select"></select>
+          <button id="btn-delete-run" class="btn btn-icon btn-sm hidden" title="Delete selected run">🗑</button>
+        </div>
       </div>
       <div class="control-group">
         <label for="subreddit-filter">Subreddit</label>
@@ -76,15 +81,15 @@
         </div>
         <div class="field">
           <label for="inp-duration">Duration (hrs)</label>
-          <input id="inp-duration" type="number" step="0.05" min="0" max="72" value="0.05" />
+          <input id="inp-duration" type="number" step="0.05" min="0" max="72" value="0.05" required />
         </div>
         <div class="field">
           <label for="inp-interval">Interval (min)</label>
-          <input id="inp-interval" type="number" step="0.1" min="0.05" max="180" value="0.5" />
+          <input id="inp-interval" type="number" step="0.1" min="0.05" max="180" value="0.5" required />
         </div>
         <div class="field">
           <label for="inp-limit">Limit</label>
-          <input id="inp-limit" type="number" min="1" max="100" value="25" />
+          <input id="inp-limit" type="number" min="1" max="100" value="25" required />
         </div>
         <div class="field field-actions">
           <button id="btn-start" type="submit" class="btn btn-primary">Start Tracking</button>
@@ -100,6 +105,15 @@
         <div class="progress-bar">
           <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
         </div>
+      </div>
+    </section>
+
+    <!-- Pending First Snapshot Banner -->
+    <section id="pending-banner" class="card pending-banner hidden">
+      <div class="spinner" aria-hidden="true"></div>
+      <div>
+        <strong>Fetching initial snapshot from Reddit…</strong>
+        <p class="muted">Charts and leaderboard will populate automatically as soon as snapshot #1 completes.</p>
       </div>
     </section>
 
@@ -144,7 +158,7 @@
       <div class="card-header wrap">
         <div>
           <h2>Trajectory Explorer</h2>
-          <p class="muted">Click any post in the leaderboard below to isolate its curve, or hover to inspect exact snapshots.</p>
+          <p class="muted">Select checkboxes in the leaderboard to compare posts, or click a row for a deep dive.</p>
         </div>
         <div class="chart-controls">
           <div class="pill-group" id="y-mode-pills">
@@ -153,6 +167,15 @@
             <button class="pill" data-ymode="velocity">Velocity (pts/hr)</button>
             <button class="pill" data-ymode="num_comments">Comments</button>
           </div>
+          <div class="pill-group" id="trace-count-pills" title="Highlighted curves">
+            <button class="pill active" data-topn="6">Top 6</button>
+            <button class="pill" data-topn="10">Top 10</button>
+            <button class="pill" data-topn="999">All</button>
+          </div>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chk-hide-bg" />
+            <span>Hide Background</span>
+          </label>
           <label class="toggle-chip">
             <input type="checkbox" id="chk-log" />
             <span>Log Scale</span>
@@ -161,7 +184,7 @@
             <input type="checkbox" id="chk-age" />
             <span>X: Post Age (hrs)</span>
           </label>
-          <button id="btn-clear-isolate" class="btn btn-secondary btn-sm hidden">Show All</button>
+          <button id="btn-clear-isolate" class="btn btn-secondary btn-sm hidden">Clear Selection</button>
         </div>
       </div>
       <div id="trajectory-chart" class="chart-box"></div>
@@ -182,6 +205,10 @@
             <button class="pill" data-pattern="steady climber">Steady Climber</button>
             <button class="pill" data-pattern="declining">Declining</button>
           </div>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chk-stickied" />
+            <span>Show Stickied</span>
+          </label>
           <input id="search-input" type="search" placeholder="Filter by title or author..." />
         </div>
       </div>
@@ -190,8 +217,10 @@
         <table id="leaderboard-table">
           <thead>
             <tr>
-              <th data-sort="rank">#</th>
+              <th class="col-check" title="Compare on chart">✓</th>
+              <th data-sort="rank_last">#</th>
               <th data-sort="title">Post</th>
+              <th>Trend</th>
               <th data-sort="pattern">Pattern</th>
               <th data-sort="last_score" class="num">Score</th>
               <th data-sort="absolute_growth" class="num">Growth</th>

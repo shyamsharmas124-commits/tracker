@@ -92,25 +92,25 @@ def parse_subreddits(raw: str | Sequence[str]) -> list[str]:
     return result
 
 
-def build_session(user_agent: str = DEFAULT_USER_AGENT, max_retries: int = 3) -> requests.Session:
-    """Create a requests Session configured with retry and 429 backoff."""
+def build_session(user_agent: str = DEFAULT_USER_AGENT) -> requests.Session:
+    """Create a requests Session with connection pooling and Reddit User-Agent."""
     session = requests.Session()
     session.headers.update({"User-Agent": user_agent})
-    retry = Retry(
-        total=max_retries,
-        connect=max_retries,
-        read=max_retries,
-        status=max_retries,
-        backoff_factor=1.5,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=frozenset({"GET"}),
-        respect_retry_after_header=True,
-        raise_on_status=False,
-    )
-    adapter = HTTPAdapter(max_retries=retry)
+    adapter = HTTPAdapter(max_retries=Retry(total=0))
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+
+def _retry_delay(response: requests.Response | None, attempt: int) -> float:
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.5, min(float(retry_after), 60.0))
+            except ValueError:
+                pass
+    return min(1.5 * (2 ** attempt), 30.0)
 
 
 def fetch_posts(
@@ -122,8 +122,10 @@ def fetch_posts(
     user_agent: str = DEFAULT_USER_AGENT,
     timeout: int = 20,
     session: requests.Session | None = None,
+    max_retries: int = 3,
+    stop_event: threading.Event | None = None,
 ) -> list[RedditPost]:
-    """Fetch the current listing from Reddit's public JSON endpoint."""
+    """Fetch the current listing from Reddit's public JSON endpoint with interruptible retries."""
     clean_sub = normalize_subreddit(subreddit)
     if limit < 1 or limit > 100:
         raise ValueError("limit must be between 1 and 100.")
@@ -135,15 +137,49 @@ def fetch_posts(
 
     own_session = session is None
     active_session = session or build_session(user_agent=user_agent)
+    retryable_statuses = {429, 500, 502, 503, 504}
+    payload: object = None
+
     try:
-        response = active_session.get(
-            url,
-            headers={"User-Agent": user_agent},
-            params=params,
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        payload = response.json()
+        for attempt in range(max_retries + 1):
+            if stop_event is not None and stop_event.is_set():
+                return []
+            response: requests.Response | None = None
+            try:
+                response = active_session.get(
+                    url,
+                    headers={"User-Agent": user_agent},
+                    params=params,
+                    timeout=timeout,
+                )
+                if response.status_code in retryable_statuses and attempt < max_retries:
+                    delay = _retry_delay(response, attempt)
+                    logger.warning(
+                        "HTTP %d from r/%s; retrying in %.1fs (attempt %d/%d)",
+                        response.status_code,
+                        clean_sub,
+                        delay,
+                        attempt + 1,
+                        max_retries,
+                    )
+                    if stop_event is not None:
+                        if stop_event.wait(timeout=delay):
+                            return []
+                    else:
+                        time.sleep(delay)
+                    continue
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except requests.RequestException:
+                if attempt >= max_retries:
+                    raise
+                delay = _retry_delay(response, attempt)
+                if stop_event is not None:
+                    if stop_event.wait(timeout=delay):
+                        return []
+                else:
+                    time.sleep(delay)
     finally:
         if own_session:
             active_session.close()
@@ -261,6 +297,7 @@ def poll_subreddit(
                         time_filter=time_filter,
                         user_agent=user_agent,
                         session=session,
+                        stop_event=stop_event,
                     )
                     if not posts:
                         logger.warning("Snapshot %d/%d: r/%s returned 0 posts.", index + 1, snapshot_count, sub)
@@ -336,6 +373,11 @@ def poll_subreddit(
     except KeyboardInterrupt:
         final_status = "stopped"
         logger.info("Polling interrupted by user after %d/%d snapshots.", completed, snapshot_count)
+    except Exception as exc:
+        final_status = "failed"
+        last_error = str(exc)
+        logger.exception("Polling failed unexpectedly: %s", exc)
+        raise
     finally:
         session.close()
         if db_path is not None:

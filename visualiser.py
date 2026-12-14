@@ -73,10 +73,14 @@ def plot_trajectories(
     ax_gain = fig.add_subplot(grid[0, 1])
     ax_scatter = fig.add_subplot(grid[1, :])
 
-    # Track label y-positions on ax_abs to avoid vertical overlap
-    placed_y: list[float] = []
-    y_span = max(float(frame["score"].max() - frame["score"].min()), 1.0)
+    placed_labels: list[tuple[float, float]] = []
+    y_min = float(frame["score"].min())
+    y_max = float(frame["score"].max())
+    y_span = max(y_max - y_min, 1.0)
     min_gap = y_span * 0.045
+    t_min = frame["snapshot_time"].min().timestamp()
+    t_max = frame["snapshot_time"].max().timestamp()
+    t_span = max(t_max - t_min, 1.0)
 
     for post_id, group in frame.groupby("post_id", sort=False):
         group = group.sort_values("snapshot_time")
@@ -126,11 +130,21 @@ def plot_trajectories(
             ax_abs.scatter(last_x, last_y, color=color, s=40, zorder=5)
             ax_gain.scatter(last_x, float(net_gain.iloc[-1]), color=color, s=40, zorder=5)
 
+            last_ts = last_x.timestamp()
             adj_y = last_y
-            for prev_y in sorted(placed_y):
+            nearby_y = sorted(
+                py for px, py in placed_labels if abs(last_ts - px) <= t_span * 0.25
+            )
+            for prev_y in nearby_y:
                 if abs(adj_y - prev_y) < min_gap:
-                    adj_y = prev_y + min_gap
-            placed_y.append(adj_y)
+                    candidate_up = prev_y + min_gap
+                    candidate_down = prev_y - min_gap
+                    if candidate_up <= y_max + y_span * 0.05:
+                        adj_y = candidate_up
+                    elif candidate_down >= y_min:
+                        adj_y = candidate_down
+            adj_y = max(y_min, min(y_max + y_span * 0.05, adj_y))
+            placed_labels.append((last_ts, adj_y))
 
             ax_abs.annotate(
                 str(group["title"].iloc[-1])[:28],
@@ -149,7 +163,7 @@ def plot_trajectories(
     ax_abs.set_xlabel("Snapshot time (UTC)")
     ax_abs.set_ylabel("Reddit score")
     if highlight_ids:
-        ax_abs.legend(loc="upper left", fontsize=7.5, frameon=True, framealpha=0.85)
+        ax_abs.legend(loc="best", fontsize=7.5, frameon=True, framealpha=0.85)
 
     ax_gain.set_title("Net Score Gain Since First Snapshot (UTC)", fontsize=13, weight="bold")
     ax_gain.set_xlabel("Snapshot time (UTC)")

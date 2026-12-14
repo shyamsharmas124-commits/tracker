@@ -1,108 +1,76 @@
-# Bug Audit Report
+# Bug Audit Report (Current Codebase)
 
-Deep audit of `tracker.py`, `analyser.py`, `visualiser.py`, and `README.md`.
+Deep audit of `server.py`, `tracker.py`, `storage.py`, `analyser.py`, `visualiser.py`, `static/app.js`, and `render.yaml`.
 
 ---
 
-## Critical / High-Severity Bugs
+## High-Severity Bugs
 
-### 1. Broken Half-Splitting & Skipped Data Point in `classify_pattern()`
-- **Location:** `analyser.py` (lines 35–47)
-- **Code:**
-  ```python
-  midpoint = len(scores) // 2
-  first_half_growth = float(scores.iloc[midpoint - 1] - scores.iloc[0]) if midpoint > 0 else 0.0
-  second_half_growth = float(scores.iloc[-1] - scores.iloc[midpoint])
-  ```
-- **Bug:**
-  1. **Skipped transition:** `first_half_growth` ends at `midpoint - 1` and `second_half_growth` starts at `midpoint`. The growth between `scores.iloc[midpoint - 1]` and `scores.iloc[midpoint]` is completely dropped.
-  2. **3-snapshot failure:** When `len(scores) == 3`, `midpoint = 1`, so `first_half_growth = scores.iloc[0] - scores.iloc[0] = 0.0` *always*. Any 3-snapshot post with `second_half_growth > 0` is classified as `"late accelerator"`, even if it jumped +1000 in the first interval and +1 in the second (e.g., `[10, 1010, 1011]`).
-  3. **Negative growth misclassification:** If `first_half_growth < 0` (e.g., `-10`) and `second_half_growth == 0`, `0 > (-10) * 1.25` evaluates to `True`, misclassifying a declining-then-flat post as `"late accelerator"`.
+### 1. Race Condition on `POST /api/runs/start` & Empty State Flash
+- **Location:** `server.py` (lines 118–150), `static/app.js` (lines 354–356)
+- **Bug:** `start_run()` spawns a daemon thread (`thread.start()`) and returns `{"run_id": ..., "status": "running"}` immediately—**before** `poll_subreddit()` executes `upsert_run(..., status="running")` or fetches snapshot #1.
+- The frontend immediately calls `fetchRuns()` and `fetchAnalysis()`. If the worker hasn't written the `runs` row yet, `fetchRuns()` never sees `status === "running"` and **never starts the 4-second `pollTimer`**. Meanwhile `fetchAnalysis()` gets a `404` and hides the dashboard behind `"No Snapshot Data Yet"`.
 
-### 2. No HTTP Error Handling, Retries, or Rate-Limit Backoff in `tracker.py`
-- **Location:** `tracker.py` (lines 51–52, 139–145)
-- **Bug:** `fetch_posts()` calls `requests.get()` and `response.raise_for_status()` with no `try/except`, no retry logic, and no `HTTP 429` (`Retry-After`) handling. A single transient network error, timeout, or Reddit rate-limit response at any point during a 3-hour run crashes the entire process and aborts remaining snapshots.
+### 2. Zombie `"running"` Runs After Server Restart
+- **Location:** `server.py` (lines 42–44, 153–163), `storage.py` (lines 95–112)
+- **Bug:** `_active_runs` is stored only in process memory. If the server restarts or crashes while a run is `"running"` in SQLite, `_active_runs` is empty on restart. The UI keeps showing `Polling (...)` forever and `POST /api/runs/{run_id}/stop` returns `404 Run is not currently active.` with no way to clear or stop the zombie run.
 
-### 3. `None` Values in Reddit JSON Payload Cause `TypeError` Crash
-- **Location:** `tracker.py` (lines 60–66)
-- **Code:**
-  ```python
-  score=int(data.get("score", 0)),
-  num_comments=int(data.get("num_comments", 0)),
-  created_utc=float(data.get("created_utc", 0.0)),
-  ```
-- **Bug:** `dict.get(key, default)` only returns `default` when `key` is absent, not when the key is present with value `null` (`None`). If Reddit returns `"score": null` or `"num_comments": null`, `int(None)` raises `TypeError` and crashes the poll. Similarly, `str(data.get("title", ""))` produces the literal string `"None"` if `"title": null`.
+### 3. `POST /api/demo` `run_id` Collision Within the Same Second
+- **Location:** `server.py` (line 168)
+- **Bug:** `run_id = f"demo-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"` has only 1-second resolution (no UUID suffix). Clicking **Load Demo Data** twice within 1 second (or in rapid tests) collides on `run_id`, causing `INSERT OR IGNORE` to drop rows or overwrite run metadata.
 
-### 4. Empty CSV File Skips Header Creation and Corrupts Data
-- **Location:** `tracker.py` (lines 83–100)
-- **Bug:** `file_exists = csv_path.exists()` only checks path existence, not whether the file is non-empty (`csv_path.stat().st_size > 0`). If an empty 0-byte `post_history.csv` exists (e.g., from an interrupted run or pre-created file), `writer.writeheader()` is skipped, creating a headerless CSV that crashes `analyser.py` with `KeyError`.
+### 4. Unhandled Exception in `poll_subreddit` Marks Failed Runs as `"completed"`
+- **Location:** `tracker.py` (lines 244, 246–340)
+- **Bug:** `final_status = "completed"` is initialized before `try:`. If an unexpected exception (e.g., `sqlite3.OperationalError`, `PermissionError` on CSV, or `ValueError`) occurs inside the loop, `finally:` writes `status=final_status` (`"completed"`) instead of `"failed"`, masking crashes.
+
+### 5. `stickied` String `"False"` Evaluates to `True` in `_prepare_frame()`
+- **Location:** `analyser.py` (lines 49–50)
+- **Bug:** `df["stickied"] = df["stickied"].fillna(0).astype(bool)` converts any non-empty string—including `"False"` or `"false"` or `"0"`—to `True`! If a CSV contains `"False"` as text, every single post is treated as stickied and filtered out.
 
 ---
 
 ## Medium-Severity Bugs
 
-### 5. Declining Posts and 1-Snapshot Posts Win "Most Consistent Post"
-- **Location:** `analyser.py` (lines 21–32, 104)
-- **Bug:**
-  1. `_score_consistency()` returns `1.0` when `deltas.empty` (i.e., posts with only 1 snapshot) and when `mean_delta == 0 and std_delta == 0` (flat 0-growth posts).
-  2. `coefficient = abs(std_delta / mean_delta)` takes `abs()`, so a post that steadily *loses* 10 points every interval (`deltas = [-10, -10, -10]`) gets `consistency = 1.0`.
-  3. `build_report()` sorts by `consistency` alone (`frame.sort_values('consistency', ascending=False).iloc[0]`), so a 1-snapshot post or a flat/declining post beats genuinely consistent growing posts.
+### 6. `GET /api/export/csv` Ignores `subreddit` Filter
+- **Location:** `server.py` (lines 355–380), `static/app.js` (lines 410–418)
+- **Bug:** `app.js` sends `?source=...&run_id=...&subreddit=...` to `/api/export/csv`, `/api/export/json`, and `/api/export/report`. However, `export_csv()` does not accept or apply `subreddit`, so exporting CSV when filtered to one subreddit silently exports all subreddits.
 
-### 6. Time-Unaware Metrics When Posts Drop Out and Reappear
-- **Location:** `analyser.py` (lines 54–62)
-- **Bug:** `deltas = scores.diff().dropna()` and `acceleration = deltas.diff().dropna().mean()` treat every consecutive row for a `post_id` as equally spaced in time. If a post falls out of the top 25 `/hot` listing for 2 hours and then reappears, a 2-hour delta is compared directly against 30-minute deltas, distorting `acceleration`, `consistency`, and `pattern`.
+### 7. `urllib3` `Retry` Blocks `stop_event` During `429` Backoff
+- **Location:** `tracker.py` (lines 80–94, 326–331)
+- **Bug:** `urllib3.util.retry.Retry` with `respect_retry_after_header=True` sleeps synchronously inside `session.get()`. If Reddit returns `429` with `Retry-After: 120`, clicking **Stop Run** or pressing `Ctrl+C` cannot interrupt the 120-second sleep.
 
-### 7. Duplicate `(post_id, snapshot_time)` Rows Not Deduplicated
-- **Location:** `analyser.py` (lines 17, 53–54)
-- **Bug:** If `post_history.csv` contains duplicate rows for the same `post_id` and `snapshot_time` (e.g., from overlapping runs or Reddit listing quirks), `analyse_history()` counts them as separate snapshots, inflating `snapshot_count` and skewing `deltas` (`0` delta) and `consistency`.
+### 8. Main Plotly Chart Renders All 25+ Posts in Horizontal Legend
+- **Location:** `static/app.js` (lines 217–233, 248–249)
+- **Bug:** `showlegend: true` is set on the layout while every trace (including 20+ dimmed background posts) has a `name` and no `showlegend: false`. The legend balloons to multiple rows below the chart, cluttering the UI.
 
-### 8. `README.md` Smoke Test Clamped Silently & Fires 61 Requests
-- **Location:** `README.md` (line 36), `tracker.py` (lines 134–135)
-- **Bug:** `README.md` instructs `python tracker.py technology --duration-hours 0.1 --interval-minutes 0.05 --limit 10`. However, `tracker.py` silently clamps `interval_minutes` to `max(interval_minutes, 0.1)` (6 seconds instead of 3 seconds), resulting in `int(360 // 6) + 1 = 61` requests over 6 minutes—which is very likely to trigger Reddit rate limits for a "quick smoke test".
+### 9. `launch-form` Sends `null` on Blank Numeric Inputs & Alerts `[object Object]`
+- **Location:** `static/app.js` (lines 453–478)
+- **Bug:** If a numeric input is cleared, `parseFloat("")` returns `NaN`, which `JSON.stringify` serializes as `null`. FastAPI returns HTTP `422` with `detail` as an array of validation objects, and `alert(err.detail || ...)` displays `[object Object]`.
 
-### 9. Inconsistent Sorting Between `analyse_history()` and `build_report()`
-- **Location:** `analyser.py` (lines 85–88, 93, 103)
-- **Bug:** `build_report()` prints `frame.iloc[0]` as `"Fastest growth post"` (relying on `analyse_history()`'s multi-column sort `["absolute_growth", "consistency", "percentage_growth_rate"]`), while `fastest = frame.sort_values("absolute_growth", ascending=False).head(5)` sorts only by `absolute_growth`. On ties, `fastest.iloc[0]` and `frame.iloc[0]` can disagree.
+### 10. `percentage_growth_rate` Misleading When `first_score <= 0`
+- **Location:** `analyser.py` (lines 149–151)
+- **Bug:** `percentage_growth_rate = (absolute_growth / first_score) * 100.0 if first_score > 0 else float(absolute_growth * 100.0)` treats `first_score == 0` identically to `1` and produces distorted percentages for downvoted posts (`first_score < 0`).
 
-### 10. Missing Parent Directory Creation in `analyser.py` and `visualiser.py`
-- **Location:** `analyser.py` (line 139), `visualiser.py` (line 50)
-- **Bug:** `tracker.py` calls `csv_path.parent.mkdir(parents=True, exist_ok=True)`, but `analyser.py` (`output_path.write_text(...)`) and `visualiser.py` (`fig.savefig(output_path, ...)`) do not. Passing `--output out/report.txt` or `--output out/chart.png` crashes with `FileNotFoundError` if `out/` does not exist.
-
-### 11. All Highlighted Trajectories Share One Color with No Legend
-- **Location:** `visualiser.py` (lines 31–43)
-- **Bug:** Every highlighted post (up to 8 lines) is plotted with `color="#d1495b"` and no legend. When lines cross, it is impossible to distinguish which trajectory belongs to which post.
-
-### 12. Overlapping Text Labels in `visualiser.py`
-- **Location:** `visualiser.py` (lines 36–43)
-- **Bug:** `ax.text(group["snapshot_time"].iloc[-1], group["score"].iloc[-1], ...)` places labels at exact final coordinates with no offset or collision avoidance. Posts with similar final scores or posts that dropped off early produce overlapping, unreadable labels.
+### 11. `visualiser.py` Label Repulsion Can Push Labels Outside Plot Bounds
+- **Location:** `visualiser.py` (lines 107–125)
+- **Bug:** Vertical collision avoidance checks `placed_y` globally without checking horizontal (`last_x`) proximity, and always pushes `adj_y` upward (`prev_y + min_gap`), which can push labels above the top axis limit when multiple top posts end near the maximum score.
 
 ---
 
 ## Low-Severity Bugs & Edge Cases
 
-### 13. Single-Snapshot Non-Highlighted Posts Are Invisible in Chart
-- **Location:** `visualiser.py` (lines 27–35)
-- **Bug:** `ax.plot()` with 1 data point renders nothing (no marker, no line). Non-highlighted posts with `snapshot_count == 1` silently vanish from the plot.
+### 12. No Double-Click Guard on `Load Demo Data` / `Start Tracking`
+- **Location:** `static/app.js` (lines 420–428, 453–478)
+- **Bug:** Neither button is disabled while the `fetch()` request is in-flight, allowing duplicate demo runs or duplicate tracking threads on rapid clicks.
 
-### 14. `visualiser.py` Fails When Run Outside `tracker/` Directory
-- **Location:** `visualiser.py` (line 10)
-- **Bug:** `from analyser import analyse_history, load_history` fails with `ModuleNotFoundError` if executed from a parent directory (e.g., `python tracker/visualiser.py`) because `tracker/` is not a Python package and has no `__init__.py`.
+### 13. `trajectories` Keyed Only by `post_id` in `server.py`
+- **Location:** `server.py` (lines 274–308)
+- **Bug:** `analyse_history()` groups by `["subreddit", "post_id"]`, whereas `get_analysis()` keys `trajectories` only by `post_id`. Non-unique synthetic IDs across subreddits would overwrite each other's trajectory.
 
-### 15. Unvalidated CLI Inputs in `tracker.py`
-- **Location:** `tracker.py` (lines 45, 133–135, 154–162)
-- **Bug:**
-  - Passing `r/technology` instead of `technology` builds `https://www.reddit.com/r/r/technology/hot.json` and fails.
-  - `--limit <= 0` or `--limit > 100` is not validated (Reddit caps listings at 100).
-  - Negative `--duration-hours` silently runs 1 snapshot instead of raising an error.
+### 14. `visualiser.py` Uses `ax_abs.legend()` Without `bbox_to_anchor`
+- **Location:** `visualiser.py` (line 130)
+- **Bug:** `loc="upper left"` inside the plot area can cover early-snapshot data lines when multiple highlighted posts start high.
 
-### 16. Polling Interval Drift
-- **Location:** `tracker.py` (lines 137–149)
-- **Bug:** `time.sleep(interval_seconds)` sleeps after each HTTP request + CSV write completes rather than compensating for request latency, causing timestamps to drift later on every iteration.
-
-### 17. Multi-Subreddit / Multi-Sort CSV Mixing
-- **Location:** `tracker.py` (lines 97–117), `analyser.py` (lines 11–18, 53)
-- **Bug:** Running `tracker.py` on different subreddits or sort modes with the default `post_history.csv` appends mixed data into one file. `analyser.py` ignores `subreddit` and `sort` columns and merges everything into one report.
-
-### 18. Unhandled `NaN` / Non-Numeric Score Values in `analyser.py`
-- **Location:** `analyser.py` (line 54)
-- **Bug:** `group["score"].astype(int)` raises an unhandled `ValueError` / `IntCastingNaNError` if any CSV row has a blank or malformed `score`.
+### 15. `render.yaml` Free Plan Wipes `tracker.db` on Spin-Down
+- **Location:** `render.yaml` (lines 1–11)
+- **Bug:** Render's `plan: free` uses an ephemeral filesystem; any `tracker.db` / `post_history.csv` data is lost whenever the container spins down after 15 minutes of inactivity or redeploys.

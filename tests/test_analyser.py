@@ -69,3 +69,22 @@ def test_analyse_history_dedup_and_time_normalization(tmp_path: Path):
     assert out_json.exists()
     report = build_report(analysis)
     assert "Fast (+200 pts, 100.0 pts/hr)" in report
+
+
+def test_stickied_string_false_and_zero_first_score(tmp_path: Path):
+    csv_path = tmp_path / "edge.csv"
+    csv_path.write_text(
+        "\n".join(
+            [
+                "snapshot_time,subreddit,sort,post_id,title,score,num_comments,stickied",
+                "2026-01-01T10:00:00+00:00,tech,hot,p1,ZeroStart,0,1,False",
+                "2026-01-01T11:00:00+00:00,tech,hot,p1,ZeroStart,50,5,false",
+                "2026-01-01T12:00:00+00:00,tech,hot,p1,ZeroStart,100,9,0",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    frame = load_history(csv_path)
+    assert len(frame) == 3
+    analysis = analyse_history(frame)
+    assert pd.isna(analysis.iloc[0]["percentage_growth_rate"])

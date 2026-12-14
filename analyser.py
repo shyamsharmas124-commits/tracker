@@ -47,7 +47,21 @@ def _prepare_frame(frame: pd.DataFrame) -> pd.DataFrame:
         df["subreddit"] = df["subreddit"].fillna("").astype(str)
 
     if "stickied" in df.columns:
-        df["stickied"] = df["stickied"].fillna(0).astype(bool)
+        df["stickied"] = df["stickied"].map(
+            lambda v: (
+                v
+                if isinstance(v, bool)
+                else (
+                    False
+                    if pd.isna(v)
+                    else (
+                        v != 0
+                        if isinstance(v, (int, float))
+                        else str(v).strip().lower() in {"1", "true", "yes", "y", "t"}
+                    )
+                )
+            )
+        )
     else:
         df["stickied"] = False
 
@@ -183,7 +197,7 @@ def analyse_history(frame: pd.DataFrame) -> pd.DataFrame:
         peak_score = int(scores.max())
         absolute_growth = last_score - first_score
         percentage_growth_rate = (
-            (absolute_growth / first_score) * 100.0 if first_score > 0 else float(absolute_growth * 100.0)
+            round((absolute_growth / first_score) * 100.0, 2) if first_score > 0 else None
         )
 
         elapsed_hours = max(
@@ -231,7 +245,7 @@ def analyse_history(frame: pd.DataFrame) -> pd.DataFrame:
                 "last_score": last_score,
                 "peak_score": peak_score,
                 "absolute_growth": absolute_growth,
-                "percentage_growth_rate": round(percentage_growth_rate, 2),
+                "percentage_growth_rate": percentage_growth_rate,
                 "velocity_pts_per_hr": round(velocity_pts_per_hr, 2),
                 "acceleration": round(acceleration, 4),
                 "consistency": round(consistency, 4),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -15,6 +16,7 @@ import uuid
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+import numpy as np
 from pydantic import BaseModel, Field
 
 _ROOT = Path(__file__).resolve().parent
@@ -29,10 +31,12 @@ from analyser import (  # noqa: E402
 )
 from storage import (  # noqa: E402
     RedditPost,
+    delete_run,
     export_db_to_csv,
     init_db,
     insert_snapshot_rows_db,
     list_runs,
+    mark_stale_runs_interrupted,
     upsert_run,
 )
 from tracker import parse_subreddits, poll_subreddit  # noqa: E402
@@ -41,8 +45,17 @@ from tracker import parse_subreddits, poll_subreddit  # noqa: E402
 DEFAULT_DB_PATH = _ROOT / "tracker.db"
 DEFAULT_CSV_PATH = _ROOT / "post_history.csv"
 STATIC_DIR = _ROOT / "static"
+MAX_CONCURRENT_RUNS = 2
 
-app = FastAPI(title="Reddit Post Growth Tracker", version="2.0.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db(DEFAULT_DB_PATH)
+    mark_stale_runs_interrupted(DEFAULT_DB_PATH)
+    yield
+
+
+app = FastAPI(title="Reddit Post Growth Tracker", version="2.1.0", lifespan=lifespan)
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -121,31 +134,56 @@ def start_run(payload: StartRunRequest) -> dict[str, object]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-    stop_event = threading.Event()
-
-    def _worker() -> None:
-        try:
-            poll_subreddit(
-                subs,
-                duration_hours=payload.duration_hours,
-                interval_minutes=payload.interval_minutes,
-                limit=payload.limit,
-                sort=payload.sort,
-                time_filter=payload.time_filter,
-                output_csv=DEFAULT_CSV_PATH,
-                db_path=DEFAULT_DB_PATH,
-                run_id=run_id,
-                stop_event=stop_event,
-            )
-        finally:
-            with _active_runs_lock:
-                _active_runs.pop(run_id, None)
-
-    thread = threading.Thread(target=_worker, daemon=True, name=f"tracker-{run_id}")
     with _active_runs_lock:
+        if len(_active_runs) >= MAX_CONCURRENT_RUNS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Maximum of {MAX_CONCURRENT_RUNS} concurrent tracking runs reached. Stop an active run first.",
+            )
+
+        run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+        stop_event = threading.Event()
+        interval_min = max(payload.interval_minutes, 0.05)
+        snapshot_total = max(1, int((payload.duration_hours * 3600.0) // (interval_min * 60.0)) + 1)
+
+        # Register in SQLite synchronously before starting thread so /api/runs sees it immediately
+        upsert_run(
+            DEFAULT_DB_PATH,
+            run_id=run_id,
+            subreddits=subs,
+            sort=payload.sort,
+            started_at=datetime.now(timezone.utc),
+            status="running",
+            duration_hours=payload.duration_hours,
+            interval_minutes=interval_min,
+            limit_count=payload.limit,
+            snapshots_completed=0,
+            snapshots_total=snapshot_total,
+        )
+
+        def _worker() -> None:
+            try:
+                poll_subreddit(
+                    subs,
+                    duration_hours=payload.duration_hours,
+                    interval_minutes=payload.interval_minutes,
+                    limit=payload.limit,
+                    sort=payload.sort,
+                    time_filter=payload.time_filter,
+                    output_csv=DEFAULT_CSV_PATH,
+                    db_path=DEFAULT_DB_PATH,
+                    run_id=run_id,
+                    stop_event=stop_event,
+                )
+            except Exception:
+                pass
+            finally:
+                with _active_runs_lock:
+                    _active_runs.pop(run_id, None)
+
+        thread = threading.Thread(target=_worker, daemon=True, name=f"tracker-{run_id}")
         _active_runs[run_id] = {"thread": thread, "stop_event": stop_event}
-    thread.start()
+        thread.start()
 
     return {"run_id": run_id, "subreddits": subs, "status": "running"}
 
@@ -162,10 +200,21 @@ def stop_run(run_id: str) -> dict[str, str]:
     return {"run_id": run_id, "status": "stopping"}
 
 
+@app.delete("/api/runs/{run_id}")
+def remove_run(run_id: str) -> dict[str, object]:
+    with _active_runs_lock:
+        if run_id in _active_runs:
+            raise HTTPException(status_code=409, detail="Stop the active run before deleting it.")
+    deleted = delete_run(DEFAULT_DB_PATH, run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return {"run_id": run_id, "deleted": True}
+
+
 @app.post("/api/demo")
 def create_demo_run() -> dict[str, object]:
     """Seed a realistic 3-hour multi-post demo dataset into SQLite."""
-    run_id = f"demo-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    run_id = f"demo-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     start_time = datetime.now(timezone.utc) - timedelta(hours=3)
     rng = random.Random(42)
 
@@ -284,8 +333,12 @@ def get_analysis(
     analysis = analyse_history(frame)
 
     trajectories: dict[str, list[dict[str, object]]] = {}
-    for post_id, group in frame.groupby("post_id", sort=False):
+    group_cols = ["subreddit", "post_id"] if frame["subreddit"].astype(bool).any() else ["post_id"]
+    for _, group in frame.groupby(group_cols, sort=False):
         group = group.sort_values("snapshot_time")
+        sub_name = str(group["subreddit"].iloc[0])
+        pid = str(group["post_id"].iloc[0])
+        post_key = f"{sub_name}:{pid}"
         first_score = int(group["score"].iloc[0])
         created_raw = str(group["created_utc"].iloc[0]).strip()
         created_dt = None
@@ -317,10 +370,13 @@ def get_analysis(
             )
             prev_score = sc
             prev_time = ts
-        trajectories[str(post_id)] = pts
+        trajectories[post_key] = pts
 
     subreddits = sorted({str(s) for s in frame["subreddit"].unique() if str(s)})
-    records = analysis.to_dict(orient="records")
+    clean_analysis = analysis.replace({np.nan: None})
+    records = clean_analysis.to_dict(orient="records")
+    for rec in records:
+        rec["post_key"] = f"{rec.get('subreddit', '')}:{rec['post_id']}"
 
     growing = analysis[analysis["absolute_growth"] > 0]
     consistent_pool = growing if not growing.empty else analysis
@@ -362,17 +418,28 @@ def get_analysis(
 def export_csv(
     run_id: str | None = Query(default=None),
     source: str = Query(default="db", pattern="^(db|csv)$"),
+    subreddit: str | None = Query(default=None),
 ):
-    if source == "csv":
-        if not DEFAULT_CSV_PATH.exists():
-            raise HTTPException(status_code=404, detail="post_history.csv not found.")
-        return FileResponse(DEFAULT_CSV_PATH, filename="post_history.csv", media_type="text/csv")
-
-    tmp_io = io.StringIO()
     import csv
     from storage import CSV_FIELDNAMES, load_snapshots_db
 
-    rows = load_snapshots_db(DEFAULT_DB_PATH, run_id=run_id)
+    if source == "csv":
+        if not DEFAULT_CSV_PATH.exists():
+            raise HTTPException(status_code=404, detail="post_history.csv not found.")
+        if not subreddit:
+            return FileResponse(DEFAULT_CSV_PATH, filename="post_history.csv", media_type="text/csv")
+        frame = _load_frame(source="csv", subreddit=subreddit, include_stickied=True)
+        tmp_io = io.StringIO()
+        frame.to_csv(tmp_io, index=False)
+        tmp_io.seek(0)
+        return StreamingResponse(
+            iter([tmp_io.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{subreddit}.csv"'},
+        )
+
+    tmp_io = io.StringIO()
+    rows = load_snapshots_db(DEFAULT_DB_PATH, run_id=run_id, subreddit=subreddit)
     if not rows:
         raise HTTPException(status_code=404, detail="No rows found to export.")
     writer = csv.DictWriter(tmp_io, fieldnames=CSV_FIELDNAMES)
@@ -380,7 +447,7 @@ def export_csv(
     for row in rows:
         writer.writerow({field: row.get(field, "") for field in CSV_FIELDNAMES})
     tmp_io.seek(0)
-    filename = f"{run_id or 'snapshots'}.csv"
+    filename = f"{run_id or 'snapshots'}{f'-{subreddit}' if subreddit else ''}.csv"
     return StreamingResponse(
         iter([tmp_io.getvalue()]),
         media_type="text/csv",
@@ -395,7 +462,7 @@ def export_json(
     subreddit: str | None = Query(default=None),
 ) -> JSONResponse:
     frame = _load_frame(run_id=run_id, source=source, subreddit=subreddit)
-    analysis = analyse_history(frame)
+    analysis = analyse_history(frame).replace({np.nan: None})
     return JSONResponse(
         content=analysis.to_dict(orient="records"),
         headers={"Content-Disposition": 'attachment; filename="growth_analysis.json"'},

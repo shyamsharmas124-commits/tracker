@@ -1,14 +1,19 @@
 const state = {
   runs: [],
   hasCsv: false,
-  selectedSource: "db", // "db" or "csv"
+  selectedSource: "db",
   selectedRunId: "",
   selectedSubreddit: "",
+  includeStickied: false,
   analysis: null,
+  lastSnapshotsCompleted: -1,
   yMode: "score",
+  topN: 6,
+  hideBackground: false,
   logScale: false,
   usePostAge: false,
-  isolatedPostId: null,
+  selectedKeys: new Set(),
+  hoveredKey: null,
   patternFilter: "",
   searchQuery: "",
   sortBy: "absolute_growth",
@@ -32,6 +37,26 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
+function showToast(message, type = "info") {
+  const container = $("toast-container");
+  const el = document.createElement("div");
+  el.className = `toast toast-${type}`;
+  el.innerHTML = `<span>${escapeHtml(message)}</span>`;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+function extractApiError(errBody, fallback) {
+  if (!errBody) return fallback;
+  if (typeof errBody.detail === "string") return errBody.detail;
+  if (Array.isArray(errBody.detail)) {
+    return errBody.detail
+      .map((d) => `${(d.loc || []).slice(-1)[0] || "field"}: ${d.msg}`)
+      .join("; ");
+  }
+  return fallback;
+}
+
 function patternBadgeClass(pattern) {
   return "badge badge-" + String(pattern || "").replace(/\s+/g, "-");
 }
@@ -43,6 +68,31 @@ function themeColors() {
     text: isLight ? "#1c1b18" : "#f2efe9",
     grid: isLight ? "#e5e0d5" : "#282723",
   };
+}
+
+function renderSparkline(pts, pattern) {
+  if (!pts || pts.length < 2) return '<span class="muted">—</span>';
+  const scores = pts.map((p) => p.score);
+  const min = Math.min(...scores);
+  const max = Math.max(...scores);
+  const span = max - min || 1;
+  const w = 58;
+  const h = 20;
+  const coords = scores
+    .map((s, idx) => {
+      const x = (idx / (scores.length - 1)) * (w - 4) + 2;
+      const y = h - 2 - ((s - min) / span) * (h - 4);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  const stroke =
+    pattern === "late accelerator" ? "#4ca771"
+    : pattern === "early peaker" ? "#d99b26"
+    : pattern === "declining" ? "#c94f56"
+    : "#4d88b5";
+  return `<svg class="sparkline" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+    <polyline fill="none" stroke="${stroke}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" points="${coords}" />
+  </svg>`;
 }
 
 async function fetchRuns() {
@@ -88,7 +138,10 @@ async function fetchRuns() {
     select.value = currentVal;
   }
 
-  updateLiveBanner();
+  const canDelete = state.selectedSource === "db" && Boolean(state.selectedRunId);
+  $("btn-delete-run").classList.toggle("hidden", !canDelete);
+
+  return updateLiveBanner();
 }
 
 function updateLiveBanner() {
@@ -108,32 +161,48 @@ function updateLiveBanner() {
     $("progress-error").textContent = running.last_error || "";
     $("progress-fill").style.width = `${pct}%`;
 
+    const shouldRefreshAnalysis =
+      running.run_id === state.selectedRunId &&
+      running.snapshots_completed > 0 &&
+      running.snapshots_completed !== state.lastSnapshotsCompleted;
+
     if (!state.pollTimer) {
       state.pollTimer = setInterval(async () => {
-        await fetchRuns();
-        await fetchAnalysis();
+        const refreshNeeded = await fetchRuns();
+        if (refreshNeeded || !state.analysis) {
+          await fetchAnalysis();
+        }
       }, 4000);
     }
-  } else {
-    state.activeRunId = null;
-    pill.textContent = "Idle";
-    pill.className = "status-pill status-idle";
-    progWrap.classList.add("hidden");
-    btnStop.classList.add("hidden");
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
+    return shouldRefreshAnalysis;
   }
+
+  state.activeRunId = null;
+  pill.textContent = "Idle";
+  pill.className = "status-pill status-idle";
+  progWrap.classList.add("hidden");
+  btnStop.classList.add("hidden");
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  return false;
 }
 
 async function fetchAnalysis() {
+  const selectedRun = state.runs.find((r) => r.run_id === state.selectedRunId);
+  const isWaitingFirstSnap =
+    selectedRun && selectedRun.status === "running" && selectedRun.snapshots_completed === 0;
+
   if (state.runs.length === 0 && !state.hasCsv) {
-    toggleDataViews(false);
+    toggleDataViews(false, false);
     return;
   }
 
-  const params = new URLSearchParams({ source: state.selectedSource });
+  const params = new URLSearchParams({
+    source: state.selectedSource,
+    include_stickied: String(state.includeStickied),
+  });
   if (state.selectedSource === "db" && state.selectedRunId) {
     params.set("run_id", state.selectedRunId);
   }
@@ -143,21 +212,25 @@ async function fetchAnalysis() {
 
   const res = await fetch(`/api/analysis?${params.toString()}`);
   if (!res.ok) {
-    toggleDataViews(false);
+    toggleDataViews(false, Boolean(isWaitingFirstSnap));
     return;
   }
 
   state.analysis = await res.json();
+  if (selectedRun) {
+    state.lastSnapshotsCompleted = selectedRun.snapshots_completed;
+  }
   populateSubredditFilter(state.analysis.subreddits || []);
-  toggleDataViews(true);
+  toggleDataViews(true, false);
   renderKPIs();
   renderMainChart();
   renderLeaderboard();
   updateExportLinks();
 }
 
-function toggleDataViews(hasData) {
-  $("empty-state").classList.toggle("hidden", hasData);
+function toggleDataViews(hasData, isPendingFirstSnap) {
+  $("pending-banner").classList.toggle("hidden", !isPendingFirstSnap || hasData);
+  $("empty-state").classList.toggle("hidden", hasData || isPendingFirstSnap);
   $("kpi-strip").classList.toggle("hidden", !hasData);
   $("chart-section").classList.toggle("hidden", !hasData);
   $("leaderboard-section").classList.toggle("hidden", !hasData);
@@ -196,21 +269,26 @@ function renderKPIs() {
 function renderMainChart() {
   const { posts, trajectories } = state.analysis;
   const tc = themeColors();
-  const topIds = new Set(posts.slice(0, 6).map((p) => p.post_id));
+  const hasSelection = state.selectedKeys.size > 0;
+  const topIds = new Set(posts.slice(0, state.topN).map((p) => p.post_key));
 
-  $("btn-clear-isolate").classList.toggle("hidden", !state.isolatedPostId);
+  $("btn-clear-isolate").classList.toggle("hidden", !hasSelection);
 
   const traces = [];
   let colorIdx = 0;
 
   posts.forEach((post) => {
-    const pts = trajectories[post.post_id] || [];
+    const key = post.post_key;
+    const pts = trajectories[key] || [];
     if (!pts.length) return;
 
-    const isIsolated = state.isolatedPostId === post.post_id;
-    const isHighlighted = state.isolatedPostId ? isIsolated : topIds.has(post.post_id);
-    const color = isHighlighted ? PALETTE[colorIdx++ % PALETTE.length] : "#64748b";
+    const isSelected = state.selectedKeys.has(key);
+    const isHovered = state.hoveredKey === key;
+    const isHighlighted = hasSelection ? isSelected : topIds.has(key);
 
+    if (state.hideBackground && !isHighlighted && !isHovered) return;
+
+    const color = isHighlighted || isHovered ? PALETTE[colorIdx++ % PALETTE.length] : "#7a766d";
     const xVals = pts.map((p) => (state.usePostAge ? p.post_age_hours : p.snapshot_time));
     const yVals = pts.map((p) => p[state.yMode]);
 
@@ -218,11 +296,12 @@ function renderMainChart() {
       type: "scatter",
       mode: pts.length === 1 ? "markers" : "lines+markers",
       name: `r/${post.subreddit}: ${post.title.slice(0, 34)}`,
+      showlegend: isHighlighted,
       x: xVals,
       y: yVals,
-      line: { width: isHighlighted ? 2.8 : 1.1, color },
-      marker: { size: isHighlighted ? 6 : 3, color },
-      opacity: isHighlighted ? 0.96 : (state.isolatedPostId ? 0.12 : 0.25),
+      line: { width: isHovered ? 3.5 : (isHighlighted ? 2.6 : 1.0), color },
+      marker: { size: isHighlighted || isHovered ? 6 : 3, color },
+      opacity: isHovered ? 1.0 : (isHighlighted ? 0.94 : (hasSelection ? 0.12 : 0.22)),
       hovertemplate:
         `<b>${escapeHtml(post.title.slice(0, 55))}</b><br>` +
         `r/${escapeHtml(post.subreddit)} · ${escapeHtml(post.pattern)}<br>` +
@@ -240,6 +319,7 @@ function renderMainChart() {
   };
 
   const layout = {
+    uirevision: "true",
     paper_bgcolor: tc.bg,
     plot_bgcolor: tc.bg,
     font: { color: tc.text, size: 12 },
@@ -258,7 +338,7 @@ function renderMainChart() {
     },
   };
 
-  Plotly.newPlot("trajectory-chart", traces, layout, { responsive: true, displaylogo: false });
+  Plotly.react("trajectory-chart", traces, layout, { responsive: true, displaylogo: false });
 }
 
 function renderLeaderboard() {
@@ -285,36 +365,70 @@ function renderLeaderboard() {
   });
 
   tbody.innerHTML = rows
-    .map(
-      (r, idx) => `
-      <tr data-post-id="${escapeHtml(r.post_id)}">
-        <td>${idx + 1}</td>
+    .map((r, idx) => {
+      const checked = state.selectedKeys.has(r.post_key) ? "checked" : "";
+      const pts = state.analysis.trajectories[r.post_key] || [];
+      const rankNum = r.rank_last > 0 ? r.rank_last : idx + 1;
+      const rankDeltaHtml =
+        r.rank_change > 0
+          ? `<span class="rank-delta rank-up">▲${r.rank_change}</span>`
+          : r.rank_change < 0
+          ? `<span class="rank-delta rank-down">▼${Math.abs(r.rank_change)}</span>`
+          : "";
+      const pctText = r.percentage_growth_rate !== null && r.percentage_growth_rate !== undefined
+        ? `${r.percentage_growth_rate}%`
+        : "N/A";
+
+      return `
+      <tr data-post-key="${escapeHtml(r.post_key)}">
+        <td class="col-check" onclick="event.stopPropagation()">
+          <input type="checkbox" class="row-check" data-post-key="${escapeHtml(r.post_key)}" ${checked} />
+        </td>
+        <td>${rankNum}${rankDeltaHtml}</td>
         <td class="post-title-cell">
           <a class="post-title-link" href="${escapeHtml(r.permalink || '#')}" target="_blank" onclick="event.stopPropagation()">
             ${escapeHtml(r.title)}
           </a>
           <div class="post-meta">r/${escapeHtml(r.subreddit)} · u/${escapeHtml(r.author || 'unknown')} · ${r.snapshot_count} snaps</div>
         </td>
+        <td>${renderSparkline(pts, r.pattern)}</td>
         <td><span class="${patternBadgeClass(r.pattern)}">${escapeHtml(r.pattern)}</span></td>
         <td class="num"><strong>${r.last_score}</strong></td>
-        <td class="num">${r.absolute_growth >= 0 ? "+" : ""}${r.absolute_growth} <span class="muted">(${r.percentage_growth_rate}%)</span></td>
+        <td class="num">${r.absolute_growth >= 0 ? "+" : ""}${r.absolute_growth} <span class="muted">(${pctText})</span></td>
         <td class="num">${r.velocity_pts_per_hr} pts/h</td>
         <td class="num">${r.consistency.toFixed(3)}</td>
         <td class="num">${r.comment_last} <span class="muted">(+${r.comment_growth})</span></td>
         <td class="num">${r.post_age_hours}h</td>
       </tr>
-    `
-    )
+    `;
+    })
     .join("");
 
+  tbody.querySelectorAll(".row-check").forEach((chk) => {
+    chk.addEventListener("change", (e) => {
+      const key = e.target.dataset.postKey;
+      if (e.target.checked) state.selectedKeys.add(key);
+      else state.selectedKeys.delete(key);
+      renderMainChart();
+    });
+  });
+
   tbody.querySelectorAll("tr").forEach((tr) => {
-    tr.addEventListener("click", () => openDrawer(tr.dataset.postId));
+    tr.addEventListener("click", () => openDrawer(tr.dataset.postKey));
+    tr.addEventListener("mouseenter", () => {
+      state.hoveredKey = tr.dataset.postKey;
+      renderMainChart();
+    });
+    tr.addEventListener("mouseleave", () => {
+      state.hoveredKey = null;
+      renderMainChart();
+    });
   });
 }
 
-function openDrawer(postId) {
-  const post = state.analysis.posts.find((p) => p.post_id === postId);
-  const pts = state.analysis.trajectories[postId] || [];
+function openDrawer(postKey) {
+  const post = state.analysis.posts.find((p) => p.post_key === postKey);
+  const pts = state.analysis.trajectories[postKey] || [];
   if (!post) return;
 
   $("drawer-sub").textContent = `r/${post.subreddit}`;
@@ -333,13 +447,14 @@ function openDrawer(postId) {
   `;
 
   $("drawer-isolate").onclick = () => {
-    state.isolatedPostId = postId;
+    state.selectedKeys = new Set([postKey]);
     renderMainChart();
+    renderLeaderboard();
     closeDrawer();
   };
 
   const tc = themeColors();
-  Plotly.newPlot(
+  Plotly.react(
     "drawer-chart",
     [
       {
@@ -406,34 +521,63 @@ function updateExportLinks() {
   $("exp-report").href = `/api/export/report?${qs}`;
 }
 
-async function seedDemo() {
-  const res = await fetch("/api/demo", { method: "POST" });
-  const data = await res.json();
-  state.selectedSource = "db";
-  state.selectedRunId = data.run_id;
-  state.selectedSubreddit = "";
-  state.isolatedPostId = null;
-  await fetchRuns();
-  await fetchAnalysis();
+async function seedDemo(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/demo", { method: "POST" });
+    if (!res.ok) {
+      showToast("Failed to seed demo dataset.", "error");
+      return;
+    }
+    const data = await res.json();
+    state.selectedSource = "db";
+    state.selectedRunId = data.run_id;
+    state.selectedSubreddit = "";
+    state.selectedKeys.clear();
+    state.lastSnapshotsCompleted = -1;
+    await fetchRuns();
+    await fetchAnalysis();
+    showToast("Loaded 3-hour demo dataset.", "success");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function bindEvents() {
   $("run-select").addEventListener("change", async (e) => {
+    if (!e.target.value) return;
     const [src, rid] = e.target.value.split(":");
     state.selectedSource = src;
     state.selectedRunId = rid || "";
-    state.isolatedPostId = null;
+    state.selectedKeys.clear();
+    state.lastSnapshotsCompleted = -1;
+    await fetchRuns();
+    await fetchAnalysis();
+  });
+
+  $("btn-delete-run").addEventListener("click", async () => {
+    if (!state.selectedRunId || state.selectedSource !== "db") return;
+    const res = await fetch(`/api/runs/${state.selectedRunId}`, { method: "DELETE" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(extractApiError(err, "Could not delete run."), "error");
+      return;
+    }
+    showToast("Deleted run.", "success");
+    state.selectedRunId = "";
+    state.analysis = null;
+    await fetchRuns();
     await fetchAnalysis();
   });
 
   $("subreddit-filter").addEventListener("change", async (e) => {
     state.selectedSubreddit = e.target.value;
-    state.isolatedPostId = null;
+    state.selectedKeys.clear();
     await fetchAnalysis();
   });
 
-  $("btn-demo").addEventListener("click", seedDemo);
-  $("btn-demo-empty").addEventListener("click", seedDemo);
+  $("btn-demo").addEventListener("click", () => seedDemo($("btn-demo")));
+  $("btn-demo-empty").addEventListener("click", () => seedDemo($("btn-demo-empty")));
 
   $("btn-theme").addEventListener("click", () => {
     const cur = document.documentElement.getAttribute("data-theme");
@@ -449,33 +593,51 @@ function bindEvents() {
 
   $("launch-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const payload = {
-      subreddits: $("inp-subs").value,
-      sort: $("inp-sort").value,
-      duration_hours: parseFloat($("inp-duration").value),
-      interval_minutes: parseFloat($("inp-interval").value),
-      limit: parseInt($("inp-limit").value, 10),
-    };
-    const res = await fetch("/api/runs/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      state.selectedSource = "db";
-      state.selectedRunId = data.run_id;
-      await fetchRuns();
-      await fetchAnalysis();
-    } else {
-      const err = await res.json();
-      alert(err.detail || "Failed to start tracking run.");
+    const duration = parseFloat($("inp-duration").value);
+    const interval = parseFloat($("inp-interval").value);
+    const limit = parseInt($("inp-limit").value, 10);
+    if (Number.isNaN(duration) || Number.isNaN(interval) || Number.isNaN(limit)) {
+      showToast("Please enter valid numeric values for duration, interval, and limit.", "error");
+      return;
+    }
+
+    const btn = $("btn-start");
+    btn.disabled = true;
+    try {
+      const res = await fetch("/api/runs/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subreddits: $("inp-subs").value,
+          sort: $("inp-sort").value,
+          duration_hours: duration,
+          interval_minutes: interval,
+          limit,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        state.selectedSource = "db";
+        state.selectedRunId = data.run_id;
+        state.selectedKeys.clear();
+        state.lastSnapshotsCompleted = -1;
+        state.analysis = null;
+        await fetchRuns();
+        await fetchAnalysis();
+        showToast(`Started tracking ${data.subreddits.map((s) => `r/${s}`).join(", ")}.`, "success");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(extractApiError(err, "Failed to start tracking run."), "error");
+      }
+    } finally {
+      btn.disabled = false;
     }
   });
 
   $("btn-stop").addEventListener("click", async () => {
     if (!state.activeRunId) return;
     await fetch(`/api/runs/${state.activeRunId}/stop`, { method: "POST" });
+    showToast("Stopping active run…", "info");
     await fetchRuns();
   });
 
@@ -488,6 +650,20 @@ function bindEvents() {
     });
   });
 
+  $("trace-count-pills").querySelectorAll(".pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("trace-count-pills").querySelectorAll(".pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.topN = parseInt(btn.dataset.topn, 10);
+      renderMainChart();
+    });
+  });
+
+  $("chk-hide-bg").addEventListener("change", (e) => {
+    state.hideBackground = e.target.checked;
+    renderMainChart();
+  });
+
   $("chk-log").addEventListener("change", (e) => {
     state.logScale = e.target.checked;
     renderMainChart();
@@ -498,9 +674,15 @@ function bindEvents() {
     renderMainChart();
   });
 
+  $("chk-stickied").addEventListener("change", async (e) => {
+    state.includeStickied = e.target.checked;
+    await fetchAnalysis();
+  });
+
   $("btn-clear-isolate").addEventListener("click", () => {
-    state.isolatedPostId = null;
+    state.selectedKeys.clear();
     renderMainChart();
+    renderLeaderboard();
   });
 
   $("pattern-pills").querySelectorAll(".pill").forEach((btn) => {
@@ -520,6 +702,7 @@ function bindEvents() {
   $("leaderboard-table").querySelectorAll("th[data-sort]").forEach((th) => {
     th.addEventListener("click", () => {
       const col = th.dataset.sort;
+      if (!col) return;
       if (state.sortBy === col) {
         state.sortDir = state.sortDir === "desc" ? "asc" : "desc";
       } else {
